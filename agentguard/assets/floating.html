@@ -453,15 +453,16 @@
       // One timed-out request must not make the next refresh wait behind it.
       if (refreshInFlight) return;
       refreshInFlight = true;
+      let timeoutId = null;
       try {
         const statePromise = window.pywebview.api.get_state();
-        const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('state timeout')), 1200));
+        const timeout = new Promise((_, reject) => { timeoutId = setTimeout(() => reject(new Error('state timeout')), 1200); });
         render(await Promise.race([statePromise, timeout]),force);
       } catch (_) {}
-      finally { refreshInFlight = false; }
+      finally { if (timeoutId !== null) clearTimeout(timeoutId); refreshInFlight = false; }
     }
     async function chooseWorkspace() { try { const changed = await window.pywebview.api.choose_workspace(); if (changed) { lastRevision = -1; selectedId = null; await refresh(true); } } catch (_) {} }
-    window.addEventListener('pywebviewready',async()=>{ translateStatic(); await window.pywebview.api.set_minimal(false); await window.pywebview.api.set_expanded(false); refresh(); setInterval(refresh,1500); });
+    window.addEventListener('pywebviewready',async()=>{ translateStatic(); await window.pywebview.api.set_minimal(false); await window.pywebview.api.set_expanded(false); refresh(); setInterval(refresh,4000); });
   </script>
 </body>
 </html>

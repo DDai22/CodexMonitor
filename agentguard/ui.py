@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -613,14 +614,29 @@ class UiApi:
         self._explicit_pids = set(explicit_pids)
         self._capture_command_lines = capture_command_lines
         self._lifecycle_lock = threading.RLock()
+        self._snapshot_cache_lock = threading.Lock()
+        self._snapshot_cache: dict[str, Any] | None = None
+        self._snapshot_cache_at = 0.0
         self._window: Any = None
         self._frame_extra = frame_extra
         self._dpi_scale = dpi_scale
 
     def get_state(self) -> dict[str, Any]:
+        # pywebview dispatches API calls independently from the renderer.  A
+        # short cache prevents a burst of bridge calls from repeatedly
+        # serializing the same 100-row snapshot.
+        now = time.monotonic()
+        with self._snapshot_cache_lock:
+            cached = self._snapshot_cache
+            if cached is not None and now - self._snapshot_cache_at < 0.75:
+                return copy.deepcopy(cached)
         with self._lifecycle_lock:
             state = self._state
-        return state.snapshot()
+        snapshot = state.snapshot()
+        with self._snapshot_cache_lock:
+            self._snapshot_cache = snapshot
+            self._snapshot_cache_at = time.monotonic()
+        return snapshot
 
     def set_expanded(self, expanded: bool) -> bool:
         if self._window is not None:
@@ -703,6 +719,9 @@ class UiApi:
             self._state = new_state
             self._stop_event = new_stop_event
             self._monitor_thread = new_thread
+        with self._snapshot_cache_lock:
+            self._snapshot_cache = None
+            self._snapshot_cache_at = 0.0
         new_thread.start()
         old_stop_event.set()
         threading.Thread(
