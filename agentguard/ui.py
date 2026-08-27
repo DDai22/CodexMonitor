@@ -277,6 +277,10 @@ class ScreeningState:
         self.recent_safe_by_category: dict[str, dict[str, dict[str, Any]]] = {}
         self.confirmed_thread_ids: set[str] = set()
         self.confirmed_workspaces: set[str] = set()
+        # The monitor can receive a burst of ETW/network events while the
+        # WebView is asking for a snapshot.  Keep the last complete snapshot so
+        # the UI never has to wait indefinitely for the presentation lock.
+        self._snapshot_cache: dict[str, Any] = copy.deepcopy(self._snapshot_locked())
 
     @staticmethod
     def _fingerprint(event: dict[str, Any], level: str, reason: str) -> str:
@@ -289,6 +293,12 @@ class ScreeningState:
             return f"network-traffic:{event.get('pid')}:{event.get('remote')}:{reason}"
         if kind == "network.traffic":
             return f"network-traffic:{event.get('session_id')}:{event.get('pid')}:{event.get('remote')}"
+        if kind == "network.dns":
+            return f"network-dns:{event.get('session_id')}:{event.get('query_name')}:{event.get('query_type')}"
+        if kind == "network.resolved":
+            return f"network-resolved:{event.get('session_id')}:{event.get('hostname')}:{event.get('remote')}"
+        if kind == "network.tls":
+            return f"network-tls:{event.get('session_id')}:{event.get('target_name')}"
         if kind == "process.started":
             return f"process:{event.get('pid')}:{event.get('create_time')}"
         if kind == "file.read":
@@ -455,7 +465,11 @@ class ScreeningState:
                         )
                     elif row["label"] == "进程 PID":
                         row["value"] = ", ".join(str(pid) for pid in existing["pids"])
-                self.revision += 1
+                # DNS/resolve/TLS events are high-volume telemetry.  Their raw
+                # records remain in events.jsonl, but a repeated UI row does
+                # not need to trigger a full DOM rebuild for every packet.
+                if kind not in {"network.dns", "network.resolved", "network.tls"}:
+                    self.revision += 1
                 return
 
             collection[fingerprint] = item
@@ -525,50 +539,59 @@ class ScreeningState:
             self.revision += 1
             return True
 
+    def _snapshot_locked(self) -> dict[str, Any]:
+        attention = list(reversed(self.attention.values()))
+        reviewed = list(reversed(self.reviewed.values()))
+        all_recent = list(reversed(self.recent_safe.values()))
+        recent = all_recent[:50]
+        if attention:
+            max_score = max(item["score"] for item in attention)
+            posture = {
+                "level": "danger" if max_score >= 80 else "review",
+                "title": f"{len(attention)} 项操作需要关注",
+                "subtitle": f"{attention[0]['attribution_label']} · {attention[0]['category']} · {attention[0]['title']}",
+                "score": max_score,
+                "primary_id": attention[0]["id"],
+            }
+        else:
+            posture = {
+                "level": "safe",
+                "title": "当前操作看起来正常",
+                "subtitle": "未发现明显的高风险行为",
+                "score": 0,
+                "primary_id": None,
+            }
+        return {
+            "revision": self.revision,
+            "workspace": self.workspace.name,
+            "workspace_path": str(self.workspace.resolve()),
+            "current_thread_id": self.current_thread_id,
+            "active": bool(self.agent_pids),
+            "pids": sorted(self.agent_pids),
+            "agent_names": sorted(self.agent_names),
+            "posture": posture,
+            "counts": copy.deepcopy(self.counts),
+            "kind_counts": copy.deepcopy(self.kind_counts),
+            "attention": attention[:50],
+            "reviewed": reviewed[:50],
+            "recent": recent,
+            "recent_by_category": {
+                category: list(reversed(items.values()))[:50]
+                for category, items in self.recent_safe_by_category.items()
+            },
+        }
+
     def snapshot(self) -> dict[str, Any]:
-        with self.lock:
-            attention = list(reversed(self.attention.values()))
-            reviewed = list(reversed(self.reviewed.values()))
-            all_recent = list(reversed(self.recent_safe.values()))
-            recent = all_recent[:50]
-            if attention:
-                max_score = max(item["score"] for item in attention)
-                posture = {
-                    "level": "danger" if max_score >= 80 else "review",
-                    "title": f"{len(attention)} 项操作需要关注",
-                    "subtitle": f"{attention[0]['attribution_label']} · {attention[0]['category']} · {attention[0]['title']}",
-                    "score": max_score,
-                    "primary_id": attention[0]["id"],
-                }
-            else:
-                posture = {
-                    "level": "safe",
-                    "title": "当前操作看起来正常",
-                    "subtitle": "未发现明显的高风险行为",
-                    "score": 0,
-                    "primary_id": None,
-                }
-            return copy.deepcopy(
-                {
-                    "revision": self.revision,
-                    "workspace": self.workspace.name,
-                    "workspace_path": str(self.workspace.resolve()),
-                    "current_thread_id": self.current_thread_id,
-                    "active": bool(self.agent_pids),
-                    "pids": sorted(self.agent_pids),
-                    "agent_names": sorted(self.agent_names),
-                    "posture": posture,
-                    "counts": self.counts,
-                    "kind_counts": self.kind_counts,
-                    "attention": attention[:50],
-                    "reviewed": reviewed[:50],
-                    "recent": recent,
-                    "recent_by_category": {
-                        category: list(reversed(items.values()))[:50]
-                        for category, items in self.recent_safe_by_category.items()
-                    },
-                }
-            )
+        # A short timeout is intentional: a stale but valid snapshot keeps the
+        # pywebview bridge responsive during an event burst.
+        if not self.lock.acquire(timeout=0.15):
+            return copy.deepcopy(self._snapshot_cache)
+        try:
+            value = self._snapshot_locked()
+            self._snapshot_cache = copy.deepcopy(value)
+            return copy.deepcopy(value)
+        finally:
+            self.lock.release()
 
 
 class UiApi:

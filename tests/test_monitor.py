@@ -316,6 +316,37 @@ class UiFormattingTests(unittest.TestCase):
         self.assertEqual(len(snapshot["attention"][0]["targets"]), 2)
         self.assertEqual(snapshot["kind_counts"]["network"], 1)
 
+    def test_verbose_network_telemetry_is_grouped(self) -> None:
+        state = ScreeningState(Path("."))
+        for sequence in (1, 2):
+            state.consume(
+                {
+                    "sequence": sequence,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "type": "network.dns",
+                    "pid": 20,
+                    "session_pid": 10,
+                    "query_name": "api.example.test",
+                    "query_type": "1",
+                    "risk": {"level": "safe", "score": 2, "severity": "low", "reasons": ["telemetry"]},
+                }
+            )
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["counts"]["safe"], 1)
+        self.assertEqual(snapshot["recent"][0]["occurrences"], 2)
+
+    def test_snapshot_returns_cached_value_when_state_lock_is_busy(self) -> None:
+        state = ScreeningState(Path("."))
+        state.lock.acquire()
+        try:
+            started = time.perf_counter()
+            snapshot = state.snapshot()
+            elapsed = time.perf_counter() - started
+        finally:
+            state.lock.release()
+        self.assertLess(elapsed, 0.5)
+        self.assertIn("posture", snapshot)
+
     def test_marking_attention_reviewed_keeps_it_in_history(self) -> None:
         state = ScreeningState(Path("."))
         state.consume(

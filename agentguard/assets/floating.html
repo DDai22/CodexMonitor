@@ -447,7 +447,19 @@
       document.getElementById('risk-stat').classList.toggle('danger',state.posture.level === 'danger'); document.getElementById('normal-count').title = state.workspace_path || state.workspace;
       renderDetails();
     }
-    async function refresh(force=false) { try { render(await window.pywebview.api.get_state(),force); } catch (_) {} }
+    let refreshInFlight = false;
+    async function refresh(force=false) {
+      // Do not queue bridge calls when the monitor is under an event burst.
+      // One timed-out request must not make the next refresh wait behind it.
+      if (refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const statePromise = window.pywebview.api.get_state();
+        const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('state timeout')), 1200));
+        render(await Promise.race([statePromise, timeout]),force);
+      } catch (_) {}
+      finally { refreshInFlight = false; }
+    }
     async function chooseWorkspace() { try { const changed = await window.pywebview.api.choose_workspace(); if (changed) { lastRevision = -1; selectedId = null; await refresh(true); } } catch (_) {} }
     window.addEventListener('pywebviewready',async()=>{ translateStatic(); await window.pywebview.api.set_minimal(false); await window.pywebview.api.set_expanded(false); refresh(); setInterval(refresh,1500); });
   </script>
